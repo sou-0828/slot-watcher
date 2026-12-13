@@ -285,6 +285,18 @@ def fetch_slots(session):
     return free, have, r
 
 
+LAST_BOOK_MSG = ""   # 予約に失敗したときの画面の文言（Discordにだけ送る）
+FAIL_FILE = Path("state/failed.json")   # 予約に失敗した枠（しばらく再挑戦しない）
+FAIL_COOLDOWN = 3 * 3600
+
+
+def _page_msg(resp):
+    import re
+    t = _soup(resp).get_text(" ", strip=True)
+    t = re.sub(r"\S+\s+\S+\s*様", "〇〇様", t)
+    return redact(t)[:300]
+
+
 def book(session, list_resp, slot):
     """
     1枠予約する。成功したら True。
@@ -299,8 +311,10 @@ def book(session, list_resp, slot):
     opt = next((o for o in sel.find_all("option") if o.get_text(strip=True).startswith(f"{m}/{d}")), None)
     if not opt:
         return False
+    global LAST_BOOK_MSG
     r = _post_form(session, list_resp.url, sel.find_parent("form"),
                    {"R_DATE": opt.get("value"), "PERIOD": slot["period"], "CANCELFLG": "0"})
+    LAST_BOOK_MSG = "確認画面: " + _page_msg(r)
     # 確認画面: 「戻る」「取消」以外の送信ボタンがあるフォームを送る
     s2 = _soup(r)
     for f in s2.find_all("form"):
@@ -309,6 +323,7 @@ def book(session, list_resp, slot):
         if btns and not any(w in labels for w in ("戻る", "キャンセル", "最新", "いいえ", "取消", "中止")):
             time.sleep(1)
             r = _post_form(session, r.url, f)
+            LAST_BOOK_MSG += "\n完了画面: " + _page_msg(r)
             break
     # 表を読み直して自分の予約になっているか確認
     time.sleep(1)
@@ -380,7 +395,7 @@ def run_approved():
         notify(f"✅ 承認された枠を予約しました\n・{label(slot)}{warn}")
         print("承認予約: 成功")
     else:
-        notify(f"⚠️ 予約できませんでした（埋まったかも）\n・{label(slot)}")
+        notify(f"⚠️ 予約できませんでした\n・{label(slot)}\n{LAST_BOOK_MSG}")
         print("承認予約: 失敗")
 
 
@@ -405,7 +420,8 @@ def run_check():
     booked = None
     if MODE == "auto":
         today = datetime.now(JST).date()
-        cand = next((s for s in slots if can_auto_book(s, have, today)), None)
+        failed = {k: t for k, t in load_json(FAIL_FILE, {}).items() if time.time() - t < FAIL_COOLDOWN}
+        cand = next((s for s in slots if can_auto_book(s, have, today) and slot_key(s) not in failed), None)
         if cand:
             time.sleep(2)
             if book(session, list_resp, cand):
@@ -414,8 +430,10 @@ def run_check():
                 notify(f"✅ 予約しました\n・{label(cand)}")
                 print("自動予約: 1件成功")
             else:
-                notify(f"⚠️ 予約できませんでした（埋まったかも）\n・{label(cand)}")
+                failed[slot_key(cand)] = time.time()
+                notify(f"⚠️ 予約できませんでした（3時間は同じ枠に再挑戦しません）\n・{label(cand)}\n{LAST_BOOK_MSG}")
                 print("自動予約: 失敗")
+            save_json(FAIL_FILE, failed)
         slots = [s for s in slots if s is not booked]
 
     seen = set(load_json(STATE_FILE, []))
