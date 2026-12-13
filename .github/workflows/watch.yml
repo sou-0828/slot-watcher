@@ -2,15 +2,15 @@ name: watch
 
 on:
   schedule:
-    # Actionsの時刻はUTC。JST 6:00〜23:55 = UTC 21:00〜14:55（深夜0〜6時は動かない）
-    # 5分おきに起動して、実際のチェック間隔は watcher.py が5〜10分でランダムに決める
+    # 予備。GitHubの定期実行は遅れたり飛ばされたりするので、
+    # 本命は外部のcron（cron-job.org）からの workflow_dispatch（5分おき）
     - cron: "*/5 21-23,0-14 * * *"
   workflow_dispatch:
     inputs:
       test_notify:
         description: "Discordにテスト通知だけ送る（サイトにはアクセスしない）"
         type: boolean
-        default: true
+        default: false
 
 permissions:
   actions: write   # 致命的エラー時に自分自身を無効化するため
@@ -32,8 +32,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
 
-      - run: pip install -q requests jpholiday beautifulsoup4
+      - run: pip install -q -r requirements.txt
 
       - name: 前回の状態を読み込む
         uses: actions/cache/restore@v4

@@ -5,8 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="robots" content="noindex">
 <meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-title" content="日付設定">
-<title>日付設定</title>
+<meta name="apple-mobile-web-app-title" content="予約設定">
+<title>予約設定</title>
 <style>
   :root {
     --bg: #111317; --card: #1b1e24; --line: #2a2e36; --text: #e8eaed;
@@ -55,12 +55,17 @@
   details summary { cursor: pointer; font-size: 14px; color: var(--sub); }
   input[type=password] { width: 100%; height: 44px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg); color: var(--text); padding: 0 12px; font-size: 15px; margin-top: 10px; }
   .hidden { display: none; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .chip { height: 38px; min-width: 56px; padding: 0 12px; border-radius: 19px; border: 1px solid var(--line); background: transparent; color: var(--text); font-size: 14px; font-weight: 600; }
+  .chip.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .sec { font-weight: 600; margin-top: 14px; }
+  .sec:first-child { margin-top: 0; }
 </style>
 </head>
 <body>
 <div class="wrap">
-  <h1>日付設定</h1>
-  <p class="lead">行きたい日をタップして「保存」。反映は次のチェック（5〜10分以内）から。</p>
+  <h1>予約設定</h1>
+  <p class="lead">行きたい日・時間をタップして「保存」。反映は次のチェック（5分以内）から。</p>
 
   <div class="card" id="setupCard">
     <details id="setup">
@@ -82,6 +87,14 @@
       </div>
       <label class="switch"><input type="checkbox" id="watch" disabled><span class="slider"></span></label>
     </div>
+    <div class="row" style="margin-top:14px">
+      <div>
+        <div style="font-weight:600">自動予約</div>
+        <div class="muted" id="modeLabel">読み込み中…</div>
+      </div>
+      <label class="switch"><input type="checkbox" id="mode" disabled><span class="slider"></span></label>
+    </div>
+    <div class="btns"><button class="btn" id="runNow" disabled>今すぐチェック</button></div>
   </div>
 
   <div class="card">
@@ -94,7 +107,14 @@
   </div>
 
   <div class="card">
-    <div class="muted" style="margin-bottom:6px">選んだ日</div>
+    <div class="sec">時間（未選択＝全部）</div>
+    <div class="chips" id="times"></div>
+    <div class="sec">曜日（未選択＝全部）</div>
+    <div class="chips" id="days"></div>
+  </div>
+
+  <div class="card">
+    <div class="muted" style="margin-bottom:6px">選んだ日・時間</div>
     <div class="summary" id="summary"></div>
     <div class="btns">
       <button class="btn" id="clear">全部外す</button>
@@ -110,6 +130,11 @@ const REPO = "slot-watcher";
 const API = `https://api.github.com/repos/${OWNER}/${REPO}/actions/variables`;
 const MAX_MONTHS_AHEAD = 9;
 const DOW = ["日","月","火","水","木","金","土"];
+const TIMES = ["9:10","10:10","11:10","12:10","13:00","14:00","15:00","16:00","17:10","18:10","19:10"];
+const WEEK = ["月","火","水","木","金","土","日"];
+let selTimes = new Set(), selDays = new Set();
+const listVal = (set, order) => order.filter(x => set.has(x)).join(",");
+const listSet = raw => new Set((raw || "").replace(/、/g, ",").split(",").map(x => x.trim()).filter(Boolean));
 
 const $ = id => document.getElementById(id);
 const pad = n => String(n).padStart(2, "0");
@@ -220,17 +245,32 @@ function render() {
     b.onclick = () => { selected.has(key) ? selected.delete(key) : selected.add(key); render(); };
     g.appendChild(b);
   }
+  const chip = (box, list, set) => {
+    $(box).innerHTML = "";
+    list.forEach(x => {
+      const b = document.createElement("button");
+      b.className = "chip" + (set.has(x) ? " on" : ""); b.textContent = x;
+      b.onclick = () => { set.has(x) ? set.delete(x) : set.add(x); render(); };
+      $(box).appendChild(b);
+    });
+  };
+  chip("times", TIMES, selTimes); chip("days", WEEK, selDays);
   renderSummary();
 }
+const curAll = () => [toValue(selected), listVal(selTimes, TIMES), listVal(selDays, WEEK)].join("|");
+let savedAll = "";
 function renderSummary() {
   const v = toValue(selected);
   $("summary").innerHTML = v
     ? v.split(", ").map(p => p.split("~").map(s => {
         const d = fromIso(s); return `${d.getMonth()+1}/${d.getDate()}(${DOW[d.getDay()]})`;
       }).join("〜")).join("、")
-    : '<span class="muted">未選択（＝全部の日の空きを通知）</span>';
-  $("save").disabled = !getToken() || v === savedValue;
-  $("save").textContent = v === savedValue ? "保存済み" : "保存";
+    : '<span class="muted">日付は未選択（＝全部の日）</span>';
+  const t = listVal(selTimes, TIMES), w = listVal(selDays, WEEK);
+  if (t || w) $("summary").innerHTML += '<div class="muted">' + [t && "時間: " + t, w && "曜日: " + w].filter(Boolean).join("　") + '</div>';
+  const same = curAll() === savedAll;
+  $("save").disabled = !getToken() || same;
+  $("save").textContent = same ? "保存済み" : "保存";
 }
 function toast(msg, kind = "ok") {
   const t = $("toast"); t.textContent = msg; t.className = `toast show ${kind}`;
@@ -249,9 +289,13 @@ async function load() {
     render(); return;
   }
   try {
-    const [dates, watch] = await Promise.all([readVar("TARGET_DATES"), readVar("WATCH_ENABLED")]);
+    const [dates, watch, mode, times, days] = await Promise.all(["TARGET_DATES", "WATCH_ENABLED", "MODE", "TARGET_TIMES", "TARGET_DAYS"].map(readVar));
     selected = parseValue(dates || "");
-    savedValue = toValue(selected);
+    selTimes = listSet(times); selDays = listSet(days);
+    savedValue = toValue(selected); savedAll = curAll();
+    $("mode").checked = mode === "auto"; $("mode").disabled = false;
+    $("modeLabel").textContent = mode === "auto" ? "空いたら1回に1枠だけ予約する" : "通知だけ（予約は自分で）";
+    $("runNow").disabled = false;
     $("watch").checked = watch === "true";
     $("watch").disabled = false;
     $("watchLabel").textContent = watch === "true" ? "5〜10分おきに確認中" : "停止中";
@@ -269,7 +313,9 @@ $("save").onclick = async () => {
   try {
     const v = toValue(selected);
     await writeVar("TARGET_DATES", v);
-    savedValue = v; toast("✅ 保存しました");
+    await writeVar("TARGET_TIMES", listVal(selTimes, TIMES));
+    await writeVar("TARGET_DAYS", listVal(selDays, WEEK));
+    savedValue = v; savedAll = curAll(); toast("✅ 保存しました");
   } catch (e) { handleError(e); }
   renderSummary();
 };
@@ -282,6 +328,30 @@ $("watch").onchange = async e => {
     toast(on ? "✅ チェックを開始しました" : "⏸ チェックを止めました");
   } catch (err) { e.target.checked = !on; handleError(err); }
   e.target.disabled = false;
+};
+$("mode").onchange = async e => {
+  const on = e.target.checked;
+  e.target.disabled = true;
+  try {
+    await writeVar("MODE", on ? "auto" : "notify");
+    $("modeLabel").textContent = on ? "空いたら1回に1枠だけ予約する" : "通知だけ（予約は自分で）";
+    toast(on ? "✅ 自動予約をオンにしました" : "⏸ 通知だけにしました");
+  } catch (err) { e.target.checked = !on; handleError(err); }
+  e.target.disabled = false;
+};
+$("runNow").onclick = async () => {
+  $("runNow").disabled = true;
+  try {
+    const res = await fetch(`https://api.github.com/repos/${OWNER}/${REPO}/actions/workflows/watch.yml/dispatches`, {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${getToken()}`, "Accept": "application/vnd.github+json", "Content-Type": "application/json" },
+      body: JSON.stringify({ ref: "main", inputs: { test_notify: "false" } })
+    });
+    if (res.status === 401 || res.status === 403) throw new Error("auth-actions");
+    if (!res.ok) throw new Error("http " + res.status);
+    toast("🚗 チェックを始めました（1分ほどで終わります）");
+  } catch (e) { toast(e.message === "auth-actions" ? "トークンにActionsの書き込み権限がありません" : "通信エラー", "ng"); }
+  setTimeout(() => $("runNow").disabled = false, 30000);
 };
 $("saveToken").onclick = () => {
   const t = $("token").value.trim();

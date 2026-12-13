@@ -423,7 +423,7 @@ def main():
     # （少し早めに「時間が来た」扱いにして、次の起動で確実にチェックされるようにする）
     interval = random.choice(range(MIN_INTERVAL_MIN, MAX_INTERVAL_MIN + 1, 5)) * 60
     save_json(SCHEDULE_FILE, {"next": now + interval - 60})
-    time.sleep(random.uniform(0, 60))  # 毎回ぴったりの時刻にならないように少しずらす
+    time.sleep(random.uniform(0, 15))  # 毎回ぴったりの時刻にならないように少しずらす（速さ優先で最大15秒）
 
     errors = load_json(ERROR_FILE, {"count": 0})
 
