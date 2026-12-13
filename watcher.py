@@ -425,7 +425,13 @@ def label(slot):
 
 
 def run_approved():
-    """承認された1枠だけ予約する"""
+    """承認された1枠だけ予約し、カレンダーも更新する"""
+    _run_approved()
+    if LAST_LIST is not None:
+        update_calendar([x for x in read_table(LAST_LIST) if x["state"] == "have"])
+
+
+def _run_approved():
     try:
         date_s, period = APPROVE.split("|")
         datetime.fromisoformat(date_s)
@@ -467,6 +473,69 @@ def run_approved():
         else:
             notify(f"⚠️ 予約できませんでした\n・{label(slot)}\n{LAST_BOOK_MSG}")
         print("承認予約: 失敗")
+
+
+# ---------------- カレンダー（iPhoneで照会する .ics を秘密のGistに置く） ----------------
+GIST_TOKEN = env("GIST_TOKEN")
+CAL_FILE = "kyoshu.ics"
+CAL_STATE = Path("state/calendar.json")
+
+
+def _ics(have):
+    """予約の一覧を .ics にする（名前や番号は入れない）"""
+    lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//slot-watcher//JP", "CALSCALE:GREGORIAN",
+             "X-WR-CALNAME:教習の予約", "X-WR-TIMEZONE:Asia/Tokyo", "REFRESH-INTERVAL;VALUE=DURATION:PT30M",
+             "BEGIN:VTIMEZONE", "TZID:Asia/Tokyo", "BEGIN:STANDARD", "DTSTART:19700101T000000",
+             "TZOFFSETFROM:+0900", "TZOFFSETTO:+0900", "TZNAME:JST", "END:STANDARD", "END:VTIMEZONE"]
+    for h in sorted(have, key=lambda x: (x["date"], int(x["period"]))):
+        hh, mm = h["time"].split(":")
+        start = datetime.fromisoformat(h["date"]).replace(hour=int(hh), minute=int(mm))
+        end = start + timedelta(minutes=50)
+        fmt = lambda d: d.strftime("%Y%m%dT%H%M%S")
+        lines += ["BEGIN:VEVENT", f"UID:{h['date']}-{h['period']}@slot-watcher",
+                  f"DTSTAMP:{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}",
+                  f"DTSTART;TZID=Asia/Tokyo:{fmt(start)}", f"DTEND;TZID=Asia/Tokyo:{fmt(end)}",
+                  f"SUMMARY:【教習所】技能教習（AT）{int(h['period'])}時限",
+                  "BEGIN:VALARM", "TRIGGER:-PT60M", "ACTION:DISPLAY", "DESCRIPTION:教習", "END:VALARM",
+                  "END:VEVENT"]
+    lines.append("END:VCALENDAR")
+    return "\r\n".join(lines) + "\r\n"
+
+
+def update_calendar(have):
+    """予約が変わったときだけGistを書き換える。初回はGistを作ってDiscordに登録用URLを送る"""
+    if not GIST_TOKEN:
+        return
+    import hashlib
+    body = _ics(have)
+    digest = hashlib.sha256("|".join(sorted(f"{h['date']}-{h['period']}" for h in have)).encode()).hexdigest()
+    st = load_json(CAL_STATE, {})
+    if st.get("digest") == digest and st.get("gist"):
+        return
+    hdr = {"Authorization": f"Bearer {GIST_TOKEN}", "Accept": "application/vnd.github+json"}
+    try:
+        gid = st.get("gist")
+        if not gid:  # キャッシュが消えていても、前に作ったGistを探して使い回す
+            r = requests.get("https://api.github.com/gists?per_page=100", headers=hdr, timeout=REQUEST_TIMEOUT)
+            r.raise_for_status()
+            gid = next((g["id"] for g in r.json() if CAL_FILE in g.get("files", {})), None)
+        payload = {"files": {CAL_FILE: {"content": body}}}
+        if gid:
+            r = requests.patch(f"https://api.github.com/gists/{gid}", headers=hdr, json=payload, timeout=REQUEST_TIMEOUT)
+            r.raise_for_status()
+        else:
+            payload.update({"description": "kyoshu calendar", "public": False})
+            r = requests.post("https://api.github.com/gists", headers=hdr, json=payload, timeout=REQUEST_TIMEOUT)
+            r.raise_for_status()
+            g = r.json()
+            gid = g["id"]
+            user = g["owner"]["login"]
+            notify("📅 教習のカレンダーを作りました。iPhoneでこのリンクを開いて「照会」を押してください\n"
+                   f"webcal://gist.githubusercontent.com/{user}/{gid}/raw/{CAL_FILE}")
+        save_json(CAL_STATE, {"gist": gid, "digest": digest})
+        print("カレンダー更新")
+    except Exception as e:
+        print(f"カレンダー更新に失敗: {type(e).__name__}")  # 本体の動きは止めない
 
 
 # ---------------- メイン ----------------
@@ -564,6 +633,7 @@ def run_check():
     # 通知に失敗した枠は覚えない → 次回もう一度通知される
     keep = [s for s in slots if notified or slot_key(s) in seen]
     save_json(STATE_FILE, [slot_key(s) for s in keep])
+    update_calendar(have)
 
 
 def main():

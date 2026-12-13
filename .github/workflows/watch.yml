@@ -56,6 +56,7 @@ jobs:
           LOGIN_ID: ${{ secrets.LOGIN_ID }}
           LOGIN_PASSWORD: ${{ secrets.LOGIN_PASSWORD }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
           TARGET_DAYS: ${{ vars.TARGET_DAYS }}
           TARGET_DATES: ${{ vars.TARGET_DATES }}
           MODE: ${{ vars.MODE || 'notify' }}
