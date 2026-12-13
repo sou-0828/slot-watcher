@@ -230,18 +230,17 @@ def login(session):
     soup2 = _soup(r2)
     if "msg=" in r2.url or soup2.find("input", attrs={"name": "USERPASSWD"}):
         # 画面の「確認:」欄のメッセージで、パスワード違いかどうかを見分ける
-        from urllib.parse import unquote_to_bytes, urlparse, parse_qs
+        import re
+        from urllib.parse import unquote_to_bytes
         msg = ""
-        q = parse_qs(urlparse(r2.url).query, keep_blank_values=True).get("msg")
-        if q:
-            try:
-                msg = unquote_to_bytes(q[0]).decode("cp932", "replace")
-            except Exception:
-                msg = q[0]
+        m = re.search(r"[?&]msg=([^&]*)", r2.url)
+        if m:
+            msg = unquote_to_bytes(m.group(1).replace("+", " ")).decode("cp932", "replace")
         text = msg + " " + soup2.get_text(" ", strip=True)
-        if "不正" in text or "パスワード" in msg:
+        # 迷ったら止める側に倒す（パスワードロックを防ぐため）
+        if "不正" in text or "パスワード" in msg or not msg:
             raise LoginFailed(redact(msg)[:100])
-        raise LoginRefused(redact(msg or "ログイン画面に戻された")[:100])
+        raise LoginRefused(redact(msg)[:100])
 
     # 車種選択: CARTYPE の選択肢から AT を選んで送る
     sel = soup2.find("select", attrs={"name": "CARTYPE"})
