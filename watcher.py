@@ -1,5 +1,5 @@
 """
-slot-watcher: 空き枠チェック（骨組み）
+slot-watcher: 空き枠チェック＋自動予約
 
 公開リポジトリなので、ログ(print)にはサイト名・日時・受付番号などを出さない。
 詳しい内容は Discord にだけ送る。
@@ -43,7 +43,8 @@ LOGIN_PASSWORD = env("LOGIN_PASSWORD")
 WEBHOOK_URL = env("DISCORD_WEBHOOK_URL")
 TARGET_DAYS = [d for d in env("TARGET_DAYS").replace("、", ",").split(",") if d]  # 例: "土,日"
 TARGET_DATES_RAW = env("TARGET_DATES")  # 例: "12/12, 12/13, 12/20~12/27"
-MODE = env("MODE", "notify")  # notify のみ対応。auto は後で追加
+TARGET_TIMES = [t for t in env("TARGET_TIMES").replace("、", ",").split(",") if t]  # 例: "9:10,16:00"（空なら全部）
+MODE = env("MODE", "notify")  # notify = 通知だけ / auto = 1回に1枠だけ自動予約
 
 
 def parse_dates(raw, today=None):
@@ -149,33 +150,184 @@ def slot_key(slot):
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 
-# ---------------- サイト操作（12月5日以降に実装） ----------------
+# ---------------- サイト操作 ----------------
+# 画面の流れ（2026-12-13に確認）
+#   login.asp  … USERID / USERPASSWD / COOKIE(hidden) を cartype.asp にPOST
+#   cartype.asp … 車種(CARTYPE=AT)を選んで reservelist.asp へ
+#   reservelist.asp … 表のマス class="Free"=空き / "Have"=自分の予約 / "Empty"=埋まり
+#                     予約は R_DATE / PERIOD / CANCELFLG=0 を confirm.asp にPOST
+# 文字コードは Shift_JIS
+
+from urllib.parse import urljoin
+
+PERIOD_TIMES = ["9:10", "10:10", "11:10", "12:10", "13:00", "14:00",
+                "15:00", "16:00", "17:10", "18:10", "19:10"]   # PERIOD 1〜11
+WEEKDAYS = "月火水木金土日"
+
 
 class LoginFailed(Exception):
     """ログイン失敗。パスワードロック(累積5回)を防ぐため即停止する。"""
 
 
+class SiteChanged(Exception):
+    """画面の作りが想定と違う。誤操作を防ぐため停止する。"""
+
+
+def _soup(resp):
+    from bs4 import BeautifulSoup
+    resp.encoding = "cp932"
+    return BeautifulSoup(resp.text, "html.parser")
+
+
+def _form_data(form):
+    """フォームの hidden / select / text の値をそのまま集める"""
+    data = {}
+    for el in form.find_all(["input", "select"]):
+        name = el.get("name")
+        if not name:
+            continue
+        if el.name == "select":
+            opt = el.find("option", selected=True) or el.find("option")
+            data[name] = opt.get("value", opt.get_text(strip=True)) if opt else ""
+        elif el.get("type", "text").lower() in ("hidden", "text", "password"):
+            data[name] = el.get("value", "")
+    return data
+
+
+def _post_form(session, page_url, form, extra=None):
+    data = _form_data(form)
+    data.update(extra or {})
+    url = urljoin(page_url, form.get("action") or page_url)
+    r = session.post(url, data={k: v.encode("cp932") if isinstance(v, str) else v
+                                for k, v in data.items()},
+                     timeout=REQUEST_TIMEOUT)
+    r.raise_for_status()
+    return r
+
+
 def login(session):
     """
-    TODO(12/5以降): ログインページを開いて USER ID / PASSWORD を送信する。
+    ログインして予約状況の画面まで進む。戻り値は (reservelist の Response)。
     - リトライは絶対にしない
     - 失敗したら LoginFailed を投げる
-    - ページ表示から3分以内に送信する
+    - ページ表示から3分以内に送信する（すぐ送るので問題なし）
     """
-    raise NotImplementedError("ログイン処理はまだ未実装")
+    r = session.get(TARGET_URL, timeout=REQUEST_TIMEOUT)
+    r.raise_for_status()
+    soup = _soup(r)
+    form = soup.find("input", attrs={"name": "USERPASSWD"})
+    form = form.find_parent("form") if form else None
+    if not form:
+        raise SiteChanged("ログイン画面にパスワード欄がない")
+    r2 = _post_form(session, r.url, form, {"USERID": LOGIN_ID, "USERPASSWD": LOGIN_PASSWORD})
+    soup2 = _soup(r2)
+    if "msg=" in r2.url or soup2.find("input", attrs={"name": "USERPASSWD"}):
+        raise LoginFailed()
+
+    # 車種選択: CARTYPE の選択肢から AT を選んで送る
+    sel = soup2.find("select", attrs={"name": "CARTYPE"})
+    if not sel:
+        raise SiteChanged("車種選択がない")
+    at = next((o for o in sel.find_all("option")
+               if o.get_text(strip=True).replace("Ａ", "A").replace("Ｔ", "T") == "AT"), None)
+    if not at:
+        raise SiteChanged("車種ATがない")
+    time.sleep(1)
+    r3 = _post_form(session, r2.url, sel.find_parent("form"),
+                    {"CARTYPE": at.get("value", at.get_text(strip=True))})
+    if "予約状況" not in _soup(r3).get_text():
+        raise SiteChanged("予約状況の画面に進めない")
+    return r3
+
+
+def _parse_date(label, today):
+    """'01/08(金)' → date（年は今日以降で一番近い日）"""
+    m, d = int(label[0:2]), int(label[3:5])
+    cand = datetime(today.year, m, d).date()
+    if cand < today - timedelta(days=7):
+        cand = datetime(today.year + 1, m, d).date()
+    return cand
+
+
+def read_table(resp):
+    """予約状況の表を読む。戻り値: [{date, weekday, period, time, state}] state=free/have"""
+    soup = _soup(resp)
+    today = datetime.now(JST).date()
+    out = []
+    for tr in soup.find_all("tr"):
+        tds = tr.find_all("td", recursive=False)
+        if len(tds) != 12:
+            continue
+        head = tds[0].get_text(strip=True)
+        if len(head) < 5 or head[2] != "/" or not head[:2].isdigit():
+            continue
+        d = _parse_date(head, today)
+        for i, td in enumerate(tds[1:]):
+            cls = " ".join(td.get("class", []))
+            state = "free" if "Free" in cls else "have" if "Have" in cls else None
+            if state:
+                out.append({"date": d.isoformat(), "weekday": WEEKDAYS[d.weekday()],
+                             "period": str(i + 1), "time": PERIOD_TIMES[i], "state": state})
+    if not out and "予約状況" not in soup.get_text():
+        raise SiteChanged("表が読めない")
+    return out
 
 
 def fetch_slots(session):
-    """
-    TODO(12/5以降): 予約画面を読み取って空き枠のリストを返す。
-    戻り値の例: [{"date": "2026-12-12", "weekday": "土", "period": "3"}]
+    """空き枠と自分の予約を返す: (free, have, reservelist_response)"""
+    r = login(session)
+    rows = read_table(r)
+    free = [x for x in rows if x["state"] == "free"]
+    have = [x for x in rows if x["state"] == "have"]
+    return free, have, r
 
-    自動予約を足すときの絶対ルール:
-    - 翌教習日の枠は取らない（夜の予約操作は「当日予約」扱いでキャンセル不可、
-      キャンセル料 5,100円/時限）。取るのは2日以上先の枠だけ
-    - 土日プラスコースなので 18:00 以降の枠は予約できない → 除外
+
+def book(session, list_resp, slot):
     """
-    raise NotImplementedError("空き枠の読み取りはまだ未実装")
+    1枠予約する。成功したら True。
+    予約状況の画面のフォーム（confirm.asp）に日付・時限を入れて送り、
+    確認画面が出たらそのフォームをもう一度送る。最後に表を読み直して確かめる。
+    """
+    soup = _soup(list_resp)
+    sel = soup.find("select", attrs={"name": "R_DATE"})
+    if not sel:
+        raise SiteChanged("予約フォームがない")
+    m, d = slot["date"][5:7], slot["date"][8:10]
+    opt = next((o for o in sel.find_all("option") if o.get_text(strip=True).startswith(f"{m}/{d}")), None)
+    if not opt:
+        return False
+    r = _post_form(session, list_resp.url, sel.find_parent("form"),
+                   {"R_DATE": opt.get("value"), "PERIOD": slot["period"], "CANCELFLG": "0"})
+    # 確認画面: 「戻る」「取消」以外の送信ボタンがあるフォームを送る
+    s2 = _soup(r)
+    for f in s2.find_all("form"):
+        btns = [b for b in f.find_all("input") if b.get("type", "").lower() in ("submit", "button")]
+        labels = "".join(b.get("value", "") for b in btns)
+        if btns and not any(w in labels for w in ("戻る", "キャンセル", "最新", "いいえ", "取消", "中止")):
+            time.sleep(1)
+            r = _post_form(session, r.url, f)
+            break
+    # 表を読み直して自分の予約になっているか確認
+    time.sleep(1)
+    s3 = _soup(r)
+    back = s3.find("form", action=lambda a: a and "reservelist" in a.lower())
+    if back:
+        r = _post_form(session, r.url, back)
+    rows = read_table(r) if "予約状況" in _soup(r).get_text() else []
+    return any(x["state"] == "have" and x["date"] == slot["date"] and x["period"] == slot["period"]
+               for x in rows)
+
+
+def can_auto_book(slot, have, today):
+    """自動予約してよい枠か（絶対ルール）"""
+    d = datetime.fromisoformat(slot["date"]).date()
+    if (d - today).days < 2:            # 翌日以内は取らない（当日予約扱い・キャンセル不可）
+        return False
+    if d.weekday() < 5 and int(slot["period"]) >= 10:   # 土日プラス: 平日は18:00まで
+        return False
+    if any(h["date"] == slot["date"] for h in have):     # ネット予約は1日1時限
+        return False
+    return True
 
 
 # ---------------- メイン ----------------
@@ -184,22 +336,40 @@ def run_check():
     session = requests.Session()
     session.headers["User-Agent"] = "Mozilla/5.0"
 
-    login(session)               # 失敗時は LoginFailed
-    time.sleep(2)                # 連続アクセスを避ける
-    slots = fetch_slots(session)
+    slots, have, list_resp = fetch_slots(session)   # 失敗時は LoginFailed / SiteChanged
 
     if TARGET_DAYS:
         slots = [s for s in slots if s.get("weekday") in TARGET_DAYS]
     if TARGET_DATES_RAW:
         dates = {d.isoformat() for d in parse_dates(TARGET_DATES_RAW)}
         slots = [s for s in slots if s.get("date") in dates]
+    if TARGET_TIMES:
+        slots = [s for s in slots if s.get("time") in TARGET_TIMES]
+    slots.sort(key=lambda s: (s["date"], int(s["period"])))
+
+    # 自動予約（1回の実行で1枠だけ）
+    booked = None
+    if MODE == "auto":
+        today = datetime.now(JST).date()
+        cand = next((s for s in slots if can_auto_book(s, have, today)), None)
+        if cand:
+            time.sleep(2)
+            if book(session, list_resp, cand):
+                booked = cand
+                have.append(cand)
+                notify(f"✅ 予約しました\n・{cand['date']}（{cand['weekday']}）{cand['time']}〜")
+                print("自動予約: 1件成功")
+            else:
+                notify(f"⚠️ 予約できませんでした（埋まったかも）\n・{cand['date']}（{cand['weekday']}）{cand['time']}〜")
+                print("自動予約: 失敗")
+        slots = [s for s in slots if s is not booked]
 
     seen = set(load_json(STATE_FILE, []))
     new_slots = [s for s in slots if slot_key(s) not in seen]
 
     notified = True
     if new_slots:
-        lines = [f"・{s['date']}（{s['weekday']}）{s['period']}時限" for s in new_slots]
+        lines = [f"・{s['date']}（{s['weekday']}）{s['time']}〜" for s in new_slots[:20]]
         notified = notify("🚗 空きが出ました\n" + "\n".join(lines) + f"\n{TARGET_URL}")
         print(f"新しい空き: {len(new_slots)}件 → " + ("通知済み" if notified else "通知失敗（次回また通知）"))
     else:
@@ -238,8 +408,8 @@ def main():
         print("サーバー停止時間なのでスキップ")
         return 0
 
-    if MODE != "notify":
-        print("MODEは notify のみ対応")
+    if MODE not in ("notify", "auto"):
+        print("MODEは notify か auto")
         return 2
 
     # 間隔を5〜10分のランダムにする（Actionsは5分おきに起動し、時間が来ていなければ何もしない）
@@ -268,9 +438,10 @@ def main():
         print("ログイン失敗 → 停止")
         return 2
 
-    except NotImplementedError:
-        print("サイト操作が未実装のためスキップ")
-        return 0
+    except SiteChanged as e:
+        notify(f"⛔ 予約サイトの画面が想定と違うので停止しました。\n{redact(str(e))}")
+        print("画面の作りが想定外 → 停止")
+        return 2
 
     except Exception as e:  # 通信エラーなど
         errors["count"] += 1

@@ -33,7 +33,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - run: pip install -q requests jpholiday
+      - run: pip install -q requests jpholiday beautifulsoup4
 
       - name: 前回の状態を読み込む
         uses: actions/cache/restore@v4
@@ -51,7 +51,8 @@ jobs:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           TARGET_DAYS: ${{ vars.TARGET_DAYS }}
           TARGET_DATES: ${{ vars.TARGET_DATES }}
-          MODE: notify
+          MODE: ${{ vars.MODE || 'notify' }}
+          TARGET_TIMES: ${{ vars.TARGET_TIMES }}
           TEST_NOTIFY: ${{ github.event_name == 'workflow_dispatch' && inputs.test_notify && 'true' || 'false' }}
           FORCE_CHECK: ${{ github.event_name == 'workflow_dispatch' && 'true' || 'false' }}
         run: |
