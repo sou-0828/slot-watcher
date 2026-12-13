@@ -44,6 +44,9 @@ WEBHOOK_URL = env("DISCORD_WEBHOOK_URL")
 TARGET_DAYS = [d for d in env("TARGET_DAYS").replace("、", ",").split(",") if d]  # 例: "土,日"
 TARGET_DATES_RAW = env("TARGET_DATES")  # 例: "12/12, 12/13, 12/20~12/27"
 TARGET_TIMES = [t for t in env("TARGET_TIMES").replace("、", ",").split(",") if t]  # 例: "9:10,16:00"（空なら全部）
+APPROVE = env("APPROVE")  # 承認された枠 "2026-12-27|8"（日付|時限）
+AUTO_MIN_DAYS = 4          # 自動予約は4日以上先だけ。1〜3日先は承認制（Discordのリンクから）
+SETTINGS_URL = "https://sou-0828.github.io/slot-watcher/"
 MODE = env("MODE", "notify")  # notify = 通知だけ / auto = 1回に1枠だけ自動予約
 
 
@@ -318,16 +321,67 @@ def book(session, list_resp, slot):
                for x in rows)
 
 
-def can_auto_book(slot, have, today):
-    """自動予約してよい枠か（絶対ルール）"""
+def basic_ok(slot, have):
+    """予約できる枠か（自動・承認どちらでも守るルール）"""
     d = datetime.fromisoformat(slot["date"]).date()
-    if (d - today).days < 2:            # 翌日以内は取らない（当日予約扱い・キャンセル不可）
-        return False
     if d.weekday() < 5 and int(slot["period"]) >= 10:   # 土日プラス: 平日は18:00まで
         return False
     if any(h["date"] == slot["date"] for h in have):     # ネット予約は1日1時限
         return False
     return True
+
+
+def days_ahead(slot, today):
+    return (datetime.fromisoformat(slot["date"]).date() - today).days
+
+
+def can_auto_book(slot, have, today):
+    """自動予約してよい枠か（4日以上先だけ）"""
+    return days_ahead(slot, today) >= AUTO_MIN_DAYS and basic_ok(slot, have)
+
+
+def needs_approval(slot, have, today):
+    """1〜3日先の枠は承認制（当日は取らない）"""
+    return 1 <= days_ahead(slot, today) < AUTO_MIN_DAYS and basic_ok(slot, have)
+
+
+def approve_link(slot):
+    return f"{SETTINGS_URL}#approve-{slot['date'].replace('-', '')}-{slot['period']}"
+
+
+def label(slot):
+    return f"{slot['date'][5:].replace('-', '/')}（{slot['weekday']}）{slot['time']}〜"
+
+
+def run_approved():
+    """承認された1枠だけ予約する"""
+    try:
+        date_s, period = APPROVE.split("|")
+        datetime.fromisoformat(date_s)
+        assert period.isdigit()
+    except (ValueError, AssertionError):
+        notify("⛔ 承認リンクの形式が正しくありません")
+        return
+    session = requests.Session()
+    session.headers["User-Agent"] = "Mozilla/5.0"
+    free, have, list_resp = fetch_slots(session)
+    slot = next((s for s in free if s["date"] == date_s and s["period"] == period), None)
+    if not slot:
+        notify(f"⚠️ もう埋まっていました\n・{date_s[5:].replace('-', '/')} {PERIOD_TIMES[int(period)-1]}〜")
+        print("承認予約: 空きなし")
+        return
+    if not basic_ok(slot, have):
+        notify(f"⚠️ この枠はネットでは予約できません（同じ日に予約済み、または平日18時以降）\n・{label(slot)}")
+        print("承認予約: ルール外")
+        return
+    time.sleep(1)
+    if book(session, list_resp, slot):
+        warn = "\n※ 明日の枠はキャンセルできません" if days_ahead(slot, datetime.now(JST).date()) <= 1 else ""
+        notify(f"✅ 承認された枠を予約しました\n・{label(slot)}{warn}")
+        print("承認予約: 成功")
+    else:
+        notify(f"⚠️ 予約できませんでした（埋まったかも）\n・{label(slot)}")
+        print("承認予約: 失敗")
 
 
 # ---------------- メイン ----------------
@@ -357,10 +411,10 @@ def run_check():
             if book(session, list_resp, cand):
                 booked = cand
                 have.append(cand)
-                notify(f"✅ 予約しました\n・{cand['date']}（{cand['weekday']}）{cand['time']}〜")
+                notify(f"✅ 予約しました\n・{label(cand)}")
                 print("自動予約: 1件成功")
             else:
-                notify(f"⚠️ 予約できませんでした（埋まったかも）\n・{cand['date']}（{cand['weekday']}）{cand['time']}〜")
+                notify(f"⚠️ 予約できませんでした（埋まったかも）\n・{label(cand)}")
                 print("自動予約: 失敗")
         slots = [s for s in slots if s is not booked]
 
@@ -369,8 +423,18 @@ def run_check():
 
     notified = True
     if new_slots:
-        lines = [f"・{s['date']}（{s['weekday']}）{s['time']}〜" for s in new_slots[:20]]
-        notified = notify("🚗 空きが出ました\n" + "\n".join(lines) + f"\n{TARGET_URL}")
+        today = datetime.now(JST).date()
+        ask = [s for s in new_slots if needs_approval(s, have, today)]
+        rest = [s for s in new_slots if s not in ask]
+        msg = []
+        if ask:
+            msg.append("🙋 3日以内の空きです。予約するならリンクを押して承認してください")
+            msg += [f"・{label(s)}\n  {approve_link(s)}" for s in ask[:10]]
+        if rest:
+            msg.append("🚗 空きが出ました")
+            msg += [f"・{label(s)}" for s in rest[:20]]
+            msg.append(TARGET_URL)
+        notified = notify("\n".join(msg))
         print(f"新しい空き: {len(new_slots)}件 → " + ("通知済み" if notified else "通知失敗（次回また通知）"))
     else:
         print("新しい空きなし")
@@ -405,8 +469,21 @@ def main():
             return 2
 
     if in_maintenance(datetime.now(JST)):
+        if APPROVE:
+            notify("⏸ 予約サイトが止まっている時間なので、承認した予約はできませんでした。時間をおいてもう一度リンクを押してください")
         print("サーバー停止時間なのでスキップ")
         return 0
+
+    if APPROVE:
+        try:
+            run_approved()
+            return 0
+        except LoginFailed:
+            notify("⛔ ログインに失敗しました（承認の予約）。パスワードを確認してください")
+            return 2
+        except Exception as e:
+            notify(f"⚠️ 承認の予約中にエラー: {type(e).__name__}")
+            return 1
 
     if MODE not in ("notify", "auto"):
         print("MODEは notify か auto")

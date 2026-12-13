@@ -67,6 +67,16 @@
   <h1>予約設定</h1>
   <p class="lead">行きたい日・時間をタップして「保存」。反映は次のチェック（5分以内）から。</p>
 
+  <div class="card hidden" id="approveCard" style="border-color:var(--accent)">
+    <div style="font-weight:600">🙋 この枠を予約しますか？</div>
+    <div class="summary" id="approveText" style="margin-top:6px"></div>
+    <div class="muted" id="approveNote"></div>
+    <div class="btns">
+      <button class="btn" id="approveNo">やめる</button>
+      <button class="btn primary" id="approveYes">予約する</button>
+    </div>
+  </div>
+
   <div class="card" id="setupCard">
     <details id="setup">
       <summary>🔑 トークン設定</summary>
@@ -353,6 +363,33 @@ $("runNow").onclick = async () => {
   } catch (e) { toast(e.message === "auth-actions" ? "トークンにActionsの書き込み権限がありません" : "通信エラー", "ng"); }
   setTimeout(() => $("runNow").disabled = false, 30000);
 };
+// ---------- 承認（Discordのリンク #approve-YYYYMMDD-時限 から） ----------
+const appr = (location.hash.match(/^#approve-(\d{8})-(\d{1,2})$/) || []);
+if (appr.length) {
+  const y = appr[1].slice(0,4), m = appr[1].slice(4,6), d = appr[1].slice(6,8), p = Number(appr[2]);
+  const date = new Date(+y, +m-1, +d);
+  const days = Math.round((date - today) / 864e5);
+  if (p >= 1 && p <= TIMES.length) {
+    $("approveText").textContent = `${+m}/${+d}(${DOW[date.getDay()]}) ${TIMES[p-1]}〜`;
+    $("approveNote").textContent = days <= 1 ? "※ 明日の枠は予約するとキャンセルできません（キャンセル料 5,100円）" : "前日の営業時間内までならキャンセル料なしで取り消せます";
+    $("approveCard").classList.remove("hidden");
+    $("approveNo").onclick = () => { $("approveCard").classList.add("hidden"); history.replaceState(null, "", location.pathname); };
+    $("approveYes").onclick = async () => {
+      if (!getToken()) { toast("先にトークンを設定してください", "ng"); return; }
+      $("approveYes").disabled = true;
+      try {
+        const res = await fetch(`https://api.github.com/repos/${OWNER}/${REPO}/actions/workflows/watch.yml/dispatches`, {
+          method: "POST",
+          headers: { "Authorization": `Bearer ${getToken()}`, "Accept": "application/vnd.github+json", "Content-Type": "application/json" },
+          body: JSON.stringify({ ref: "main", inputs: { test_notify: "false", approve: `${y}-${m}-${d}|${p}` } })
+        });
+        if (!res.ok) throw new Error(res.status === 401 || res.status === 403 ? "auth" : "http");
+        $("approveText").textContent += " → 予約を始めました。結果はDiscordに届きます";
+        history.replaceState(null, "", location.pathname);
+      } catch (e) { toast(e.message === "auth" ? "トークンが無効か権限がありません" : "通信エラー", "ng"); $("approveYes").disabled = false; }
+    };
+  }
+}
 $("saveToken").onclick = () => {
   const t = $("token").value.trim();
   if (!t) return;
