@@ -22,8 +22,9 @@ concurrency:
 
 jobs:
   check:
-    # 定期実行は変数 WATCH_ENABLED が true のときだけ動く（スイッチ）
-    if: github.event_name == 'workflow_dispatch' || vars.WATCH_ENABLED == 'true'
+    # WATCH_ENABLED が true のときだけ動く（設定ページの「チェック」スイッチ）
+    # 外部cronや「今すぐチェック」からの起動にも効く。テスト通知だけはオフでも送れる
+    if: vars.WATCH_ENABLED == 'true' || (github.event_name == 'workflow_dispatch' && inputs.test_notify)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
