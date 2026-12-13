@@ -169,7 +169,11 @@ WEEKDAYS = "月火水木金土日"
 
 
 class LoginFailed(Exception):
-    """ログイン失敗。パスワードロック(累積5回)を防ぐため即停止する。"""
+    """ログイン失敗（IDかパスワードが違う）。パスワードロック(累積5回)を防ぐため即停止する。"""
+
+
+class LoginRefused(Exception):
+    """ログインできなかったが、パスワード違いではない（夜間の処理中など）。一時的なエラー扱い。"""
 
 
 class SiteChanged(Exception):
@@ -225,7 +229,19 @@ def login(session):
     r2 = _post_form(session, r.url, form, {"USERID": LOGIN_ID, "USERPASSWD": LOGIN_PASSWORD})
     soup2 = _soup(r2)
     if "msg=" in r2.url or soup2.find("input", attrs={"name": "USERPASSWD"}):
-        raise LoginFailed()
+        # 画面の「確認:」欄のメッセージで、パスワード違いかどうかを見分ける
+        from urllib.parse import unquote_to_bytes, urlparse, parse_qs
+        msg = ""
+        q = parse_qs(urlparse(r2.url).query, keep_blank_values=True).get("msg")
+        if q:
+            try:
+                msg = unquote_to_bytes(q[0]).decode("cp932", "replace")
+            except Exception:
+                msg = q[0]
+        text = msg + " " + soup2.get_text(" ", strip=True)
+        if "不正" in text or "パスワード" in msg:
+            raise LoginFailed(redact(msg)[:100])
+        raise LoginRefused(redact(msg or "ログイン画面に戻された")[:100])
 
     # 車種選択: CARTYPE の選択肢から AT を選んで送る
     sel = soup2.find("select", attrs={"name": "CARTYPE"})
@@ -615,8 +631,9 @@ def main():
         save_json(ERROR_FILE, {"count": 0})
         return 0
 
-    except LoginFailed:
-        notify("⛔ ログインに失敗したので停止しました。\n"
+    except LoginFailed as e:
+        notify("⛔ ログインに失敗したので停止しました（IDかパスワードが違うと言われました）。\n"
+               f"サイトの表示: {e}\n"
                "パスワードを確認してから、GitHubのActionsで手動で再開してください。")
         print("ログイン失敗 → 停止")
         return 2
@@ -626,7 +643,7 @@ def main():
         print("画面の作りが想定外 → 停止")
         return 2
 
-    except Exception as e:  # 通信エラーなど
+    except Exception as e:  # 通信エラーや、パスワード違い以外でログインできなかったときなど
         errors["count"] += 1
         save_json(ERROR_FILE, errors)
         print(f"エラー（{errors['count']}回連続）: {type(e).__name__}")  # 種類だけ
