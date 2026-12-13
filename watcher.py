@@ -298,12 +298,16 @@ def _page_msg(resp):
     return redact(t)[:300]
 
 
-def book(session, list_resp, slot):
+LAST_LIST = None   # 最後に読んだ予約状況の画面（続けて操作するときに使う）
+
+
+def _submit(session, list_resp, slot, cancel=False):
     """
-    1枠予約する。成功したら True。
+    1枠を予約（cancel=Trueなら取消）する。
     予約状況の画面のフォーム（confirm.asp）に日付・時限を入れて送り、
     確認画面が出たらそのフォームをもう一度送る。最後に表を読み直して確かめる。
     """
+    global LAST_BOOK_MSG, LAST_LIST
     soup = _soup(list_resp)
     sel = soup.find("select", attrs={"name": "R_DATE"})
     if not sel:
@@ -312,29 +316,65 @@ def book(session, list_resp, slot):
     opt = next((o for o in sel.find_all("option") if o.get_text(strip=True).startswith(f"{m}/{d}")), None)
     if not opt:
         return False
-    global LAST_BOOK_MSG
     r = _post_form(session, list_resp.url, sel.find_parent("form"),
-                   {"R_DATE": opt.get("value"), "PERIOD": slot["period"], "CANCELFLG": "0"})
+                   {"R_DATE": opt.get("value"), "PERIOD": slot["period"], "CANCELFLG": "1" if cancel else "0"})
     LAST_BOOK_MSG = "確認画面: " + _page_msg(r)
-    # 確認画面: 「戻る」「取消」以外の送信ボタンがあるフォームを送る
+    # 確認画面: 「戻る」などではない送信ボタンがあるフォームを送る
+    stop_words = ("戻る", "キャンセル", "最新", "いいえ", "中止") + (() if cancel else ("取消",))
     s2 = _soup(r)
     for f in s2.find_all("form"):
         btns = [b for b in f.find_all("input") if b.get("type", "").lower() in ("submit", "button")]
         labels = "".join(b.get("value", "") for b in btns)
-        if btns and not any(w in labels for w in ("戻る", "キャンセル", "最新", "いいえ", "取消", "中止")):
+        if btns and not any(w in labels for w in stop_words):
             time.sleep(1)
             r = _post_form(session, r.url, f)
             LAST_BOOK_MSG += "\n完了画面: " + _page_msg(r)
             break
-    # 表を読み直して自分の予約になっているか確認
+    # 表を読み直して確かめる
     time.sleep(1)
     s3 = _soup(r)
     back = s3.find("form", action=lambda a: a and "reservelist" in a.lower())
     if back:
         r = _post_form(session, r.url, back)
-    rows = read_table(r) if "予約状況" in _soup(r).get_text() else []
-    return any(x["state"] == "have" and x["date"] == slot["date"] and x["period"] == slot["period"]
-               for x in rows)
+    if "予約状況" in _soup(r).get_text():
+        LAST_LIST = r
+        rows = read_table(r)
+    else:
+        rows = []
+    mine = any(x["state"] == "have" and x["date"] == slot["date"] and x["period"] == slot["period"] for x in rows)
+    return (not mine and bool(rows)) if cancel else mine
+
+
+def book(session, list_resp, slot):
+    return _submit(session, list_resp, slot)
+
+
+def cancel(session, list_resp, slot):
+    return _submit(session, list_resp, slot, cancel=True)
+
+
+def _key(x):
+    return (x["date"], int(x["period"]))
+
+
+def pick_swap(want, have, today):
+    """
+    want を取るために手放す予約を選ぶ（いちばん遅い予約）。
+    want より後の日で、2日以上先（前日までに取り消せばキャンセル料なし）のものだけ。
+    """
+    later = [h for h in have if h["date"] > want["date"] and days_ahead(h, today) >= 2]
+    return max(later, key=_key) if later else None
+
+
+def swap(session, list_resp, want, give):
+    """give を取り消して want を取る。want が取れなければ give を取り直す。"""
+    if not cancel(session, list_resp, give):
+        return "cancel_failed"
+    time.sleep(1)
+    if book(session, LAST_LIST, want):
+        return "ok"
+    time.sleep(1)
+    return "rebooked" if book(session, LAST_LIST, give) else "lost"
 
 
 def basic_ok(slot, have):
@@ -397,7 +437,18 @@ def run_approved():
         print("承認予約: 成功")
     else:
         if "3201" in LAST_BOOK_MSG or "持分の制限" in LAST_BOOK_MSG:
-            notify(f"⏸ 予約の持ち分が上限なので予約できませんでした\n・{label(slot)}\n今ある予約を1つ取り消せば取れます")
+            save_json(CAP_FILE, {"cap": len(have)})
+            give = pick_swap(slot, have, datetime.now(JST).date())
+            if not give:
+                notify(f"⏸ 予約の持ち分が上限で、手放せる予約もないので取れませんでした\n・{label(slot)}")
+                return
+            res = swap(session, LAST_LIST or list_resp, slot, give)
+            msgs = {"ok": f"🔁 承認された枠を前倒しで取りました\n・取った: {label(slot)}\n・取り消した: {label(give)}",
+                    "rebooked": f"⚠️ 取れませんでした（取り消した予約は取り直しました）\n・{label(slot)}",
+                    "lost": f"🚨 前倒しに失敗して、取り消した予約も取り直せませんでした\n・消えた予約: {label(give)}\n予約サイトを確認してください",
+                    "cancel_failed": f"⚠️ 取り消しができなかったので取れませんでした\n・{label(slot)}"}
+            notify(msgs[res])
+            print("承認予約(前倒し): " + res)
         else:
             notify(f"⚠️ 予約できませんでした\n・{label(slot)}\n{LAST_BOOK_MSG}")
         print("承認予約: 失敗")
@@ -427,10 +478,30 @@ def run_check():
         failed = {k: t for k, t in load_json(FAIL_FILE, {}).items() if time.time() - t < FAIL_COOLDOWN}
         cap = load_json(CAP_FILE, {}).get("cap")
         at_cap = cap is not None and len(have) >= cap
-        cand = None if at_cap else next(
-            (s for s in slots if can_auto_book(s, have, today) and slot_key(s) not in failed), None)
-        if at_cap:
-            print("予約の持ち分が上限なので自動予約は休み")
+        cand = next((s for s in slots if can_auto_book(s, have, today) and slot_key(s) not in failed), None)
+        if cand and at_cap:
+            give = pick_swap(cand, have, today)
+            if give:
+                time.sleep(2)
+                res = swap(session, list_resp, cand, give)
+                if res == "ok":
+                    booked = cand
+                    have = [h for h in have if h is not give] + [cand]
+                    notify(f"🔁 前倒ししました\n・取った: {label(cand)}\n・取り消した: {label(give)}")
+                elif res == "rebooked":
+                    failed[slot_key(cand)] = time.time()
+                    notify(f"⚠️ 前倒しできませんでした（取り消した予約は取り直しました）\n・狙った枠: {label(cand)}\n{LAST_BOOK_MSG}")
+                elif res == "lost":
+                    notify(f"🚨 前倒しに失敗して、取り消した予約も取り直せませんでした\n・狙った枠: {label(cand)}\n・消えた予約: {label(give)}\n予約サイトを確認してください")
+                    save_json(FAIL_FILE, failed)
+                    raise SiteChanged("前倒しの失敗で止めました")
+                else:
+                    failed[slot_key(cand)] = time.time()
+                    notify(f"⚠️ 取り消しができなかったので前倒しはやめました\n・狙った枠: {label(cand)}\n{LAST_BOOK_MSG}")
+                print("前倒し: " + res)
+            else:
+                print("予約の持ち分が上限で、手放せる予約がないので休み")
+            cand = None
         if cand:
             time.sleep(2)
             if book(session, list_resp, cand):
@@ -463,7 +534,7 @@ def run_check():
         rest = [s for s in new_slots if s not in ask]
         msg = []
         if ask:
-            msg.append("🙋 3日以内の空きです。予約するならリンクを押して承認してください")
+            msg.append("🙋 3日以内の空きです。予約するならリンクを押して承認してください（予約が上限なら、いちばん遅い予約と入れ替えます）")
             msg += [f"・{label(s)}\n  {approve_link(s)}" for s in ask[:10]]
         if rest:
             msg.append("🚗 空きが出ました")
