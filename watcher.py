@@ -288,6 +288,7 @@ def fetch_slots(session):
 LAST_BOOK_MSG = ""   # 予約に失敗したときの画面の文言（Discordにだけ送る）
 FAIL_FILE = Path("state/failed.json")   # 予約に失敗した枠（しばらく再挑戦しない）
 FAIL_COOLDOWN = 3 * 3600
+CAP_FILE = Path("state/cap.json")   # 予約の持ち分の上限（3201エラーで分かった数）
 
 
 def _page_msg(resp):
@@ -395,7 +396,10 @@ def run_approved():
         notify(f"✅ 承認された枠を予約しました\n・{label(slot)}{warn}")
         print("承認予約: 成功")
     else:
-        notify(f"⚠️ 予約できませんでした\n・{label(slot)}\n{LAST_BOOK_MSG}")
+        if "3201" in LAST_BOOK_MSG or "持分の制限" in LAST_BOOK_MSG:
+            notify(f"⏸ 予約の持ち分が上限なので予約できませんでした\n・{label(slot)}\n今ある予約を1つ取り消せば取れます")
+        else:
+            notify(f"⚠️ 予約できませんでした\n・{label(slot)}\n{LAST_BOOK_MSG}")
         print("承認予約: 失敗")
 
 
@@ -421,17 +425,30 @@ def run_check():
     if MODE == "auto":
         today = datetime.now(JST).date()
         failed = {k: t for k, t in load_json(FAIL_FILE, {}).items() if time.time() - t < FAIL_COOLDOWN}
-        cand = next((s for s in slots if can_auto_book(s, have, today) and slot_key(s) not in failed), None)
+        cap = load_json(CAP_FILE, {}).get("cap")
+        at_cap = cap is not None and len(have) >= cap
+        cand = None if at_cap else next(
+            (s for s in slots if can_auto_book(s, have, today) and slot_key(s) not in failed), None)
+        if at_cap:
+            print("予約の持ち分が上限なので自動予約は休み")
         if cand:
             time.sleep(2)
             if book(session, list_resp, cand):
                 booked = cand
                 have.append(cand)
+                cap = load_json(CAP_FILE, {}).get("cap")
+                if cap is not None and len(have) > cap:
+                    save_json(CAP_FILE, {"cap": len(have)})
                 notify(f"✅ 予約しました\n・{label(cand)}")
                 print("自動予約: 1件成功")
             else:
-                failed[slot_key(cand)] = time.time()
-                notify(f"⚠️ 予約できませんでした（3時間は同じ枠に再挑戦しません）\n・{label(cand)}\n{LAST_BOOK_MSG}")
+                if "3201" in LAST_BOOK_MSG or "持分の制限" in LAST_BOOK_MSG:
+                    save_json(CAP_FILE, {"cap": len(have)})
+                    notify(f"⏸ 予約の持ち分が上限（{len(have)}つ）なので予約できませんでした\n・{label(cand)}\n"
+                           "持っている予約が1つ終わる（教習を受ける）まで、自動予約は休んで空きの通知だけにします")
+                else:
+                    failed[slot_key(cand)] = time.time()
+                    notify(f"⚠️ 予約できませんでした（3時間は同じ枠に再挑戦しません）\n・{label(cand)}\n{LAST_BOOK_MSG}")
                 print("自動予約: 失敗")
             save_json(FAIL_FILE, failed)
         slots = [s for s in slots if s is not booked]
