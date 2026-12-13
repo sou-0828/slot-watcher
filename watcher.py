@@ -531,7 +531,7 @@ def run_check():
                 if "3201" in LAST_BOOK_MSG or "持分の制限" in LAST_BOOK_MSG:
                     save_json(CAP_FILE, {"cap": len(have)})
                     notify(f"⏸ 予約の持ち分が上限（{len(have)}つ）なので予約できませんでした\n・{label(cand)}\n"
-                           "持っている予約が1つ終わる（教習を受ける）まで、自動予約は休んで空きの通知だけにします")
+                           "次のチェックから、いちばん遅い予約と入れ替えて手前の枠を取ります（前倒し）")
                 else:
                     failed[slot_key(cand)] = time.time()
                     notify(f"⚠️ 予約できませんでした（3時間は同じ枠に再挑戦しません）\n・{label(cand)}\n{LAST_BOOK_MSG}")
