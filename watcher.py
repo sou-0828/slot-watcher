@@ -244,8 +244,8 @@ def login(session):
 
     # 車種選択: CARTYPE の選択肢から AT を選んで送る
     sel = soup2.find("select", attrs={"name": "CARTYPE"})
-    if not sel:
-        raise SiteChanged("車種選択がない")
+    if not sel:  # 夜間のお知らせ画面などのことがあるので一時エラー扱い
+        raise LoginRefused("車種選択がない: " + _page_msg(r2)[:150])
     at = next((o for o in sel.find_all("option")
                if o.get_text(strip=True).replace("Ａ", "A").replace("Ｔ", "T") == "AT"), None)
     if not at:
@@ -253,8 +253,8 @@ def login(session):
     time.sleep(1)
     r3 = _post_form(session, r2.url, sel.find_parent("form"),
                     {"CARTYPE": at.get("value", at.get_text(strip=True))})
-    if "予約状況" not in _soup(r3).get_text():
-        raise SiteChanged("予約状況の画面に進めない")
+    if "予約状況" not in _soup(r3).get_text():  # 夜間の処理中などで一時的に起きる
+        raise LoginRefused("予約状況の画面に進めない: " + _page_msg(r3)[:150])
     return r3
 
 
