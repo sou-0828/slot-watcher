@@ -538,6 +538,70 @@ def update_calendar(have):
         print(f"カレンダー更新に失敗: {type(e).__name__}")  # 本体の動きは止めない
 
 
+# ---------------- 停止中の目印（Gistに置く。workflowは無効化しない） ----------------
+# workflowを無効化すると、外部cron（cron-job.org）からの起動がエラーになり続けて
+# cron-job.org側でジョブが自動でオフになってしまうため、目印だけ残して起動はすぐ終わらせる。
+STATUS_FILE = "status.json"
+RESUME = env("RESUME") == "true"
+
+
+def _gist_hdr():
+    return {"Authorization": f"Bearer {GIST_TOKEN}", "Accept": "application/vnd.github+json"}
+
+
+def _gist_id():
+    gid = load_json(CAL_STATE, {}).get("gist")
+    if gid:
+        return gid
+    r = requests.get("https://api.github.com/gists?per_page=100", headers=_gist_hdr(), timeout=REQUEST_TIMEOUT)
+    r.raise_for_status()
+    return next((g["id"] for g in r.json() if CAL_FILE in g.get("files", {})), None)
+
+
+def read_stop():
+    """停止中なら理由を返す。読めなければ None（止まっていない扱い）"""
+    if not GIST_TOKEN:
+        return load_json(Path("state/stopped.json"), {}).get("reason")
+    try:
+        gid = _gist_id()
+        if not gid:
+            return None
+        r = requests.get(f"https://api.github.com/gists/{gid}", headers=_gist_hdr(), timeout=REQUEST_TIMEOUT)
+        r.raise_for_status()
+        f = r.json().get("files", {}).get(STATUS_FILE)
+        return json.loads(f["content"]).get("stopped") if f else None
+    except Exception as e:
+        print(f"停止状態を読めませんでした: {type(e).__name__}")
+        return None
+
+
+def write_stop(reason):
+    """停止中の目印を書く（reason=Noneで解除）。成功したらTrue"""
+    save_json(Path("state/stopped.json"), {"reason": reason} if reason else {})
+    if not GIST_TOKEN:
+        return False
+    try:
+        gid = _gist_id()
+        if not gid:
+            return False
+        body = json.dumps({"stopped": reason, "at": datetime.now(JST).isoformat(timespec="minutes")}, ensure_ascii=False)
+        r = requests.patch(f"https://api.github.com/gists/{gid}", headers=_gist_hdr(),
+                           json={"files": {STATUS_FILE: {"content": body}}}, timeout=REQUEST_TIMEOUT)
+        r.raise_for_status()
+        return True
+    except Exception as e:
+        print(f"停止状態を書けませんでした: {type(e).__name__}")
+        return False
+
+
+def stop(reason):
+    """止める。目印を書けたら0（workflowはそのまま）、書けなければ2（従来どおりworkflowを無効化）"""
+    if write_stop(reason):
+        print("停止中の目印を書きました")
+        return 0
+    return 2
+
+
 # ---------------- メイン ----------------
 
 def run_check():
@@ -650,6 +714,18 @@ def main():
         print("設定が足りないのでスキップ: " + ", ".join(missing))
         return 0
 
+    # 停止中の目印（再開ボタンで解除）
+    if RESUME:
+        write_stop(None)
+        save_json(ERROR_FILE, {"count": 0})
+        notify("▶ slot-watcherを再開しました")
+        print("再開")
+    else:
+        reason = read_stop()
+        if reason:
+            print("停止中なのでスキップ")
+            return 0
+
     if TARGET_DATES_RAW:
         try:
             parse_dates(TARGET_DATES_RAW)
@@ -657,7 +733,7 @@ def main():
             notify("⛔ TARGET_DATES の書き方が間違っているので停止しました。\n"
                    "例: 12/12, 12/13, 12/20~12/27")
             print("TARGET_DATES の形式エラー → 停止")
-            return 2
+            return stop("TARGET_DATESの書き方が間違っている")
 
     if in_maintenance(datetime.now(JST)):
         if APPROVE:
@@ -670,8 +746,8 @@ def main():
             run_approved()
             return 0
         except LoginFailed:
-            notify("⛔ ログインに失敗しました（承認の予約）。パスワードを確認してください")
-            return 2
+            notify("⛔ ログインに失敗しました（承認の予約）。パスワードを確認してください" + "\n設定ページの「再開」ボタンで再開できます。")
+            return stop("ログイン失敗（パスワード違い）")
         except Exception as e:
             notify(f"⚠️ 承認の予約中にエラー: {type(e).__name__}")
             return 1
@@ -703,14 +779,14 @@ def main():
     except LoginFailed as e:
         notify("⛔ ログインに失敗したので停止しました（IDかパスワードが違うと言われました）。\n"
                f"サイトの表示: {e}\n"
-               "パスワードを確認してから、GitHubのActionsで手動で再開してください。")
+               "パスワードを確認してから、設定ページの「再開」ボタンで再開してください。")
         print("ログイン失敗 → 停止")
-        return 2
+        return stop("ログイン失敗（パスワード違い）")
 
     except SiteChanged as e:
-        notify(f"⛔ 予約サイトの画面が想定と違うので停止しました。\n{redact(str(e))}")
+        notify(f"⛔ 予約サイトの画面が想定と違うので停止しました。\n{redact(str(e))}\n設定ページの「再開」ボタンで再開できます。")
         print("画面の作りが想定外 → 停止")
-        return 2
+        return stop("画面の作りが想定と違う")
 
     except Exception as e:  # 通信エラーや、パスワード違い以外でログインできなかったときなど
         errors["count"] += 1
@@ -718,8 +794,9 @@ def main():
         print(f"エラー（{errors['count']}回連続）: {type(e).__name__}")  # 種類だけ
         if errors["count"] >= MAX_CONSECUTIVE_ERRORS:
             notify(f"⛔ エラーが{MAX_CONSECUTIVE_ERRORS}回続いたので停止しました。\n"
-                   f"最後のエラー: {type(e).__name__}: {redact(str(e))[:300]}")
-            return 2
+                   f"最後のエラー: {type(e).__name__}: {redact(str(e))[:300]}\n設定ページの「再開」ボタンで再開できます。")
+            save_json(ERROR_FILE, {"count": 0})
+            return stop(f"エラーが{MAX_CONSECUTIVE_ERRORS}回続いた")
         return 1
 
 

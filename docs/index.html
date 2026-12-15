@@ -104,6 +104,11 @@
       </div>
       <label class="switch"><input type="checkbox" id="mode" disabled><span class="slider"></span></label>
     </div>
+    <div class="hidden" id="stopBox" style="margin-top:14px;padding:12px;border-radius:12px;border:1px solid var(--line)">
+      <div style="font-weight:600">⛔ 停止中</div>
+      <div class="muted" id="stopReason"></div>
+      <div class="btns"><button class="btn primary" id="resume">再開する</button></div>
+    </div>
     <div class="btns"><button class="btn" id="runNow" disabled>今すぐチェック</button></div>
   </div>
 
@@ -306,6 +311,7 @@ async function load() {
     $("mode").checked = mode === "auto"; $("mode").disabled = false;
     $("modeLabel").textContent = mode === "auto" ? "空いたら1回に1枠だけ予約する" : "通知だけ（予約は自分で）";
     $("runNow").disabled = false;
+    loadStop();
     $("watch").checked = watch === "true";
     $("watch").disabled = false;
     $("watchLabel").textContent = watch === "true" ? "5〜10分おきに確認中" : "停止中";
@@ -348,6 +354,35 @@ $("mode").onchange = async e => {
     toast(on ? "✅ 自動予約をオンにしました" : "⏸ 通知だけにしました");
   } catch (err) { e.target.checked = !on; handleError(err); }
   e.target.disabled = false;
+};
+async function loadStop() {
+  try {
+    const h = { "Authorization": `Bearer ${getToken()}`, "Accept": "application/vnd.github+json" };
+    const list = await (await fetch("https://api.github.com/gists?per_page=100", { headers: h })).json();
+    const g = (Array.isArray(list) ? list : []).find(x => x.files && x.files["kyoshu.ics"]);
+    if (!g) return;
+    const full = await (await fetch(`https://api.github.com/gists/${g.id}`, { headers: h })).json();
+    const f = full.files && full.files["status.json"];
+    const st = f ? JSON.parse(f.content) : {};
+    if (st.stopped) {
+      $("stopReason").textContent = `${st.stopped}（${(st.at || "").replace("T", " ")}）`;
+      $("stopBox").classList.remove("hidden");
+    } else $("stopBox").classList.add("hidden");
+  } catch (e) { /* 読めなくても他の設定は使える */ }
+}
+$("resume").onclick = async () => {
+  $("resume").disabled = true;
+  try {
+    const res = await fetch(`https://api.github.com/repos/${OWNER}/${REPO}/actions/workflows/watch.yml/dispatches`, {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${getToken()}`, "Accept": "application/vnd.github+json", "Content-Type": "application/json" },
+      body: JSON.stringify({ ref: "main", inputs: { test_notify: "false", resume: "true" } })
+    });
+    if (!res.ok) throw new Error(res.status === 401 || res.status === 403 ? "auth" : "http");
+    toast("▶ 再開しました（Discordに通知が届きます）");
+    $("stopBox").classList.add("hidden");
+  } catch (e) { toast(e.message === "auth" ? "トークンが無効か権限がありません" : "通信エラー", "ng"); }
+  $("resume").disabled = false;
 };
 $("runNow").onclick = async () => {
   $("runNow").disabled = true;

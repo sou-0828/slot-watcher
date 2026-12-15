@@ -11,6 +11,10 @@ on:
         description: "Discordにテスト通知だけ送る（サイトにはアクセスしない）"
         type: boolean
         default: false
+      resume:
+        description: "停止中を解除して再開する（設定ページの「再開」ボタン）"
+        type: boolean
+        default: false
       approve:
         description: "承認した枠を予約する（日付|時限）。設定ページから使う"
         type: string
@@ -28,7 +32,7 @@ jobs:
   check:
     # WATCH_ENABLED が true のときだけ動く（設定ページの「チェック」スイッチ）
     # 外部cronや「今すぐチェック」からの起動にも効く。テスト通知だけはオフでも送れる
-    if: vars.WATCH_ENABLED == 'true' || (github.event_name == 'workflow_dispatch' && (inputs.test_notify || inputs.approve != ''))
+    if: vars.WATCH_ENABLED == 'true' || (github.event_name == 'workflow_dispatch' && (inputs.test_notify || inputs.resume || inputs.approve != ''))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -62,6 +66,7 @@ jobs:
           MODE: ${{ vars.MODE || 'notify' }}
           TARGET_TIMES: ${{ vars.TARGET_TIMES }}
           APPROVE: ${{ github.event_name == 'workflow_dispatch' && inputs.approve || '' }}
+          RESUME: ${{ github.event_name == 'workflow_dispatch' && inputs.resume && 'true' || 'false' }}
           TEST_NOTIFY: ${{ github.event_name == 'workflow_dispatch' && inputs.test_notify && 'true' || 'false' }}
           FORCE_CHECK: ${{ github.event_name == 'workflow_dispatch' && 'true' || 'false' }}
         run: |
