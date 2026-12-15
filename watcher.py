@@ -627,6 +627,7 @@ def run_check():
         cap = load_json(CAP_FILE, {}).get("cap")
         at_cap = cap is not None and len(have) >= cap
         cand = next((s for s in slots if can_auto_book(s, have, today) and slot_key(s) not in failed), None)
+        cand0 = cand
         if cand and at_cap:
             give = pick_swap(cand, have, today)
             if give:
@@ -670,6 +671,40 @@ def run_check():
                     notify(f"⚠️ 予約できませんでした（3時間は同じ枠に再挑戦しません）\n・{label(cand)}\n{LAST_BOOK_MSG}")
                 print("自動予約: 失敗")
             save_json(FAIL_FILE, failed)
+
+        # 同じ日に、もっと早い時間の空きがあれば入れ替える（このチェックで他に何もしなかったときだけ）
+        if cand0 is None:
+            pair = None
+            for sl in slots:
+                if slot_key(sl) in failed or days_ahead(sl, today) < AUTO_MIN_DAYS:
+                    continue
+                if datetime.fromisoformat(sl["date"]).date().weekday() < 5 and int(sl["period"]) >= 10:
+                    continue
+                h = next((h for h in have if h["date"] == sl["date"] and int(sl["period"]) < int(h["period"])
+                          and days_ahead(h, today) >= 2), None)
+                if h:
+                    pair = (sl, h)
+                    break
+            if pair:
+                want, give = pair
+                time.sleep(2)
+                res = swap(session, list_resp, want, give)
+                if res == "ok":
+                    booked = want
+                    have = [x for x in have if x is not give] + [want]
+                    notify(f"⏫ 同じ日の早い時間に入れ替えました\n・取った: {label(want)}\n・取り消した: {label(give)}")
+                elif res == "rebooked":
+                    failed[slot_key(want)] = time.time()
+                    notify(f"⚠️ 早い時間に入れ替えられませんでした（元の予約は取り直しました）\n・狙った枠: {label(want)}")
+                elif res == "lost":
+                    notify(f"🚨 入れ替えに失敗して、元の予約も取り直せませんでした\n・消えた予約: {label(give)}\n予約サイトを確認してください")
+                    save_json(FAIL_FILE, failed)
+                    raise SiteChanged("入れ替えの失敗で止めました")
+                else:
+                    failed[slot_key(want)] = time.time()
+                    notify(f"⚠️ 取り消しができなかったので入れ替えはやめました\n・狙った枠: {label(want)}")
+                print("同日の早い時間へ: " + res)
+                save_json(FAIL_FILE, failed)
         slots = [s for s in slots if s is not booked]
 
     seen = set(load_json(STATE_FILE, []))
