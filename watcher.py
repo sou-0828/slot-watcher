@@ -212,6 +212,23 @@ def _post_form(session, page_url, form, extra=None):
     return r
 
 
+def _url_msg(url):
+    import re
+    from urllib.parse import unquote_to_bytes
+    m = re.search(r"[?&]msg=([^&]*)", url)
+    return unquote_to_bytes(m.group(1).replace("+", " ")).decode("cp932", "replace") if m else ""
+
+
+def _token_rejected(url):
+    """「IDまたはパスワードが不正です。 3」= 合言葉(COOKIE)が通らなかった。
+    存在しないIDで試すと、合言葉が正しければ「3501:ユーザーＩＤが間違っています」、
+    合言葉が無い・壊れていると「…不正です。 3」になる（2026/12/16 確認）。
+    パスワード違いは別のメッセージなので、これはパスワードロックの回数には入らない。"""
+    msg = _url_msg(url).strip()
+    import re
+    return re.search(r"不正です。\s*3$", msg) is not None
+
+
 def login(session):
     """
     ログインして予約状況の画面まで進む。戻り値は (reservelist の Response)。
@@ -219,14 +236,28 @@ def login(session):
     - 失敗したら LoginFailed を投げる
     - ページ表示から3分以内に送信する（すぐ送るので問題なし）
     """
-    r = session.get(TARGET_URL, timeout=REQUEST_TIMEOUT)
-    r.raise_for_status()
-    soup = _soup(r)
-    form = soup.find("input", attrs={"name": "USERPASSWD"})
-    form = form.find_parent("form") if form else None
-    if not form:
-        raise SiteChanged("ログイン画面にパスワード欄がない")
-    r2 = _post_form(session, r.url, form, {"USERID": LOGIN_ID, "USERPASSWD": LOGIN_PASSWORD})
+    # ログイン画面の隠し欄 COOKIE は1分ごとに変わる合言葉。これが通らないとサイトは
+    # 「IDまたはパスワードが不正です。 3」を返す（IDやパスワードを見る前の段階）。
+    # たまに正しく受け取った合言葉でも通らないことがあるので、そのときだけ
+    # 合言葉が切り替わるのを待って、新しい画面からもう1回だけ送る。
+    for attempt in range(2):
+        r = session.get(TARGET_URL, timeout=REQUEST_TIMEOUT)
+        r.raise_for_status()
+        soup = _soup(r)
+        form = soup.find("input", attrs={"name": "USERPASSWD"})
+        form = form.find_parent("form") if form else None
+        if not form:
+            raise SiteChanged("ログイン画面にパスワード欄がない")
+        tok = soup.find("input", attrs={"name": "COOKIE"})
+        tok_len = len((tok.get("value") or "").strip()) if tok else -1
+        r2 = _post_form(session, r.url, form, {"USERID": LOGIN_ID, "USERPASSWD": LOGIN_PASSWORD})
+        if _token_rejected(r2.url):
+            print(f"合言葉(COOKIE)が通らなかった（{attempt + 1}回目, 長さ{tok_len}）")
+            if attempt == 0:
+                time.sleep(65)
+                continue
+            raise LoginRefused("ログイン画面の合言葉が2回続けて通らなかった")
+        break
     soup2 = _soup(r2)
     if "msg=" in r2.url or soup2.find("input", attrs={"name": "USERPASSWD"}):
         # 画面の「確認:」欄のメッセージで、パスワード違いかどうかを見分ける
