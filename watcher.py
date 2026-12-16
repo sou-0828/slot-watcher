@@ -542,6 +542,7 @@ def update_calendar(have):
 # workflowを無効化すると、外部cron（cron-job.org）からの起動がエラーになり続けて
 # cron-job.org側でジョブが自動でオフになってしまうため、目印だけ残して起動はすぐ終わらせる。
 STATUS_FILE = "status.json"
+LOGINFAIL_FILE = Path("state/loginfail.json")
 RESUME = env("RESUME") == "true"
 
 
@@ -770,6 +771,13 @@ def main():
             print("TARGET_DATES の形式エラー → 停止")
             return stop("TARGET_DATESの書き方が間違っている")
 
+    if RESUME and LOGINFAIL_FILE.exists():
+        LOGINFAIL_FILE.unlink()
+    lf = load_json(LOGINFAIL_FILE, {})
+    if lf and time.time() - lf.get("t", 0) < 30 * 60 and not APPROVE:
+        print("ログインがはじかれた直後なので休み中 → スキップ")
+        return 0
+
     if in_maintenance(datetime.now(JST)):
         if APPROVE:
             notify("⏸ 予約サイトが止まっている時間なので、承認した予約はできませんでした。時間をおいてもう一度リンクを押してください")
@@ -809,9 +817,21 @@ def main():
     try:
         run_check()
         save_json(ERROR_FILE, {"count": 0})
+        if LOGINFAIL_FILE.exists():
+            LOGINFAIL_FILE.unlink()
         return 0
 
     except LoginFailed as e:
+        # サイトがたまに一瞬だけ「不正です。3」を返すので、1回目は30分休んで様子を見る。
+        # 休んだあとも続けてはじかれたら停止する（ロック防止のため、続けて2回まで）
+        lf = load_json(LOGINFAIL_FILE, {})
+        if not lf or now - lf.get("t", 0) > 6 * 3600:
+            save_json(LOGINFAIL_FILE, {"t": now})
+            notify("⚠️ ログインが1回はじかれました（サイトの一時的な不調っぽい）。30分休んでから1回だけ試します。")
+            print("ログイン失敗1回目 → 30分休む")
+            return 0
+        if LOGINFAIL_FILE.exists():
+            LOGINFAIL_FILE.unlink()
         notify("⛔ ログインに失敗したので停止しました（IDかパスワードが違うと言われました）。\n"
                f"サイトの表示: {e}\n"
                "パスワードを確認してから、設定ページの「再開」ボタンで再開してください。")
