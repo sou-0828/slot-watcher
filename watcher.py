@@ -314,6 +314,12 @@ def read_table(resp):
         for i, td in enumerate(tds[1:]):
             cls = " ".join(td.get("class", []))
             state = "free" if "Free" in cls else "have" if "Have" in cls else None
+            if state == "have":
+                # 自分の予約の中には、技能(AT)以外（仮免の効果測定「仮効」、応急救護など）も
+                # 同じ表に出てくる。技能だけを扱い、それ以外は入れ替えや取り消しの対象にしない
+                txt = td.get_text(strip=True).translate(str.maketrans("ＡＴ", "AT")).replace(" ", "").replace("　", "")
+                if txt and "AT" not in txt:
+                    state = None
             if state:
                 out.append({"date": d.isoformat(), "weekday": WEEKDAYS[d.weekday()],
                              "period": str(i + 1), "time": PERIOD_TIMES[i], "state": state})
