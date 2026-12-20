@@ -883,7 +883,7 @@ def main():
                    f"最後のエラー: {type(e).__name__}: {redact(str(e))[:300]}\n設定ページの「再開」ボタンで再開できます。")
             save_json(ERROR_FILE, {"count": 0})
             return stop(f"エラーが{MAX_CONSECUTIVE_ERRORS}回続いた")
-        return 1
+        return 0  # 1回だけの一時エラーは失敗扱いにしない（GitHubから失敗メールが来ないように）
 
 
 if __name__ == "__main__":
