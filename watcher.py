@@ -300,6 +300,9 @@ def _parse_date(label, today):
     return cand
 
 
+READ_KIND = "AT"   # 表で「自分の予約」として扱う種類（技能=AT、効果測定=仮効）
+
+
 def read_table(resp):
     """予約状況の表を読む。戻り値: [{date, weekday, period, time, state}] state=free/have"""
     soup = _soup(resp)
@@ -320,7 +323,7 @@ def read_table(resp):
                 # 自分の予約の中には、技能(AT)以外（仮免の効果測定「仮効」、応急救護など）も
                 # 同じ表に出てくる。技能だけを扱い、それ以外は入れ替えや取り消しの対象にしない
                 txt = td.get_text(strip=True).translate(str.maketrans("ＡＴ", "AT")).replace(" ", "").replace("　", "")
-                if txt and "AT" not in txt:
+                if txt and READ_KIND not in txt:
                     state = None
             if state:
                 out.append({"date": d.isoformat(), "weekday": WEEKDAYS[d.weekday()],
@@ -336,7 +339,10 @@ KAKO_UNTIL = env("KAKO_UNTIL") or "2026-12-28"   # この日までの仮効の�
 
 
 def kako_check(session, have):
-    """仮免前の効果測定（仮効）の空きを見て、新しい空きをDiscordに通知する（予約はしない）"""
+    """仮免前の効果測定（仮効）の表を見る。
+    - 仮効の予約を持っていれば、それより早い空きが出たときに前倒しする（早い枠を取ってから遅い枠を取り消す）
+    - 持っていなければ、KAKO_UNTIL までの新しい空きを通知する"""
+    global READ_KIND
     if KAKO_UNTIL.lower() == "off" or not CARTYPE_PAGE:
         return
     url, form, sel = CARTYPE_PAGE
@@ -349,16 +355,57 @@ def kako_check(session, have):
     if "予約状況" not in _soup(r).get_text():
         print("仮効: 予約状況に進めない")
         return
-    until = datetime.fromisoformat(KAKO_UNTIL).date()
+    READ_KIND = "仮効"
+    try:
+        _kako(session, r, have)
+    finally:
+        READ_KIND = "AT"
+
+
+def _kako(session, r, have):
     today = datetime.now(JST).date()
-    mine = {(h["date"], h["period"]) for h in have}
-    free = [x for x in read_table(r) if x["state"] == "free"
-            and today < datetime.fromisoformat(x["date"]).date() <= until
-            and (x["date"], x["period"]) not in mine]
+    key = lambda x: (x["date"], int(x["period"]))
+    busy = {(h["date"], h["period"]) for h in have}   # 技能と同じ時間はだめ
+    rows = read_table(r)
+    mine = sorted([x for x in rows if x["state"] == "have"], key=key)
+    free = sorted([x for x in rows if x["state"] == "free"
+                   and datetime.fromisoformat(x["date"]).date() > today
+                   and (x["date"], x["period"]) not in busy
+                   and not (datetime.fromisoformat(x["date"]).date().weekday() < 5 and int(x["period"]) >= 10)], key=key)
+    failed = load_json(FAIL_FILE, {})
+    now = time.time()
+    if mine:
+        cur = mine[0]
+        want = next((x for x in free if key(x) < key(cur)
+                     and now - failed.get("kako-" + slot_key(x), 0) > FAIL_COOLDOWN), None)
+        print(f"仮効: 予約 {label(cur)} / それより早い空き {'あり' if want else 'なし'}")
+        if not want:
+            return
+        time.sleep(2)
+        if book(session, r, want):
+            time.sleep(1)
+            if cancel(session, LAST_LIST or r, cur):
+                notify(f"🔁 仮効を前倒ししました\n・取った: {label(want)}\n・取り消した: {label(cur)}")
+            else:
+                notify(f"⚠️ 仮効の早い枠は取れたけど、元の予約を取り消せませんでした\n・取った: {label(want)}\n・残っている: {label(cur)}\n予約サイトで確認してください")
+            return
+        # 1つしか持てない場合: 遅い枠を取り消してから早い枠を取る（だめなら取り直す）
+        time.sleep(1)
+        res = swap(session, LAST_LIST or r, want, cur)
+        if res == "ok":
+            notify(f"🔁 仮効を前倒ししました\n・取った: {label(want)}\n・取り消した: {label(cur)}")
+        elif res == "lost":
+            notify(f"🚨 仮効の前倒しに失敗して、元の予約も取り直せませんでした\n・消えた予約: {label(cur)}\n予約サイトを確認してください")
+        else:
+            failed["kako-" + slot_key(want)] = now
+            save_json(FAIL_FILE, failed)
+            print("仮効: 前倒しできず " + res)
+        return
+    until = datetime.fromisoformat(KAKO_UNTIL).date()
+    free = [x for x in free if datetime.fromisoformat(x["date"]).date() <= until]
     seen = load_json(KAKO_FILE, {})
-    keys = {f"{x['date']}-{x['period']}" for x in free}
     new = [x for x in free if f"{x['date']}-{x['period']}" not in seen]
-    save_json(KAKO_FILE, {k: 1 for k in keys})
+    save_json(KAKO_FILE, {f"{x['date']}-{x['period']}": 1 for x in free})
     print(f"仮効: 空き{len(free)}件（新しい空き{len(new)}件）")
     if new:
         notify("📝 仮効（効果測定）に空きが出ました\n" + "\n".join("・" + label(x) for x in new)
