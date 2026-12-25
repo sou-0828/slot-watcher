@@ -281,6 +281,8 @@ def login(session):
                if o.get_text(strip=True).replace("Ａ", "A").replace("Ｔ", "T") == "AT"), None)
     if not at:
         raise SiteChanged("車種ATがない")
+    global CARTYPE_PAGE
+    CARTYPE_PAGE = (r2.url, sel.find_parent("form"), sel)
     time.sleep(1)
     r3 = _post_form(session, r2.url, sel.find_parent("form"),
                     {"CARTYPE": at.get("value", at.get_text(strip=True))})
@@ -326,6 +328,41 @@ def read_table(resp):
     if not out and "予約状況" not in soup.get_text():
         raise SiteChanged("表が読めない")
     return out
+
+
+CARTYPE_PAGE = None   # 車種選択の画面（仮効のチェックで使い回す）
+KAKO_FILE = Path("state/kako.json")   # 通知済みの仮効の空き
+KAKO_UNTIL = env("KAKO_UNTIL") or "2026-12-28"   # この日までの仮効の空きを通知する（空ならチェックしない: "off"）
+
+
+def kako_check(session, have):
+    """仮免前の効果測定（仮効）の空きを見て、新しい空きをDiscordに通知する（予約はしない）"""
+    if KAKO_UNTIL.lower() == "off" or not CARTYPE_PAGE:
+        return
+    url, form, sel = CARTYPE_PAGE
+    opt = next((o for o in sel.find_all("option") if "仮効" in o.get_text(strip=True)), None)
+    if not opt:
+        print("仮効: 車種の選択肢にない")
+        return
+    time.sleep(1)
+    r = _post_form(session, url, form, {"CARTYPE": opt.get("value", opt.get_text(strip=True))})
+    if "予約状況" not in _soup(r).get_text():
+        print("仮効: 予約状況に進めない")
+        return
+    until = datetime.fromisoformat(KAKO_UNTIL).date()
+    today = datetime.now(JST).date()
+    mine = {(h["date"], h["period"]) for h in have}
+    free = [x for x in read_table(r) if x["state"] == "free"
+            and today < datetime.fromisoformat(x["date"]).date() <= until
+            and (x["date"], x["period"]) not in mine]
+    seen = load_json(KAKO_FILE, {})
+    keys = {f"{x['date']}-{x['period']}" for x in free}
+    new = [x for x in free if f"{x['date']}-{x['period']}" not in seen]
+    save_json(KAKO_FILE, {k: 1 for k in keys})
+    print(f"仮効: 空き{len(free)}件（新しい空き{len(new)}件）")
+    if new:
+        notify("📝 仮効（効果測定）に空きが出ました\n" + "\n".join("・" + label(x) for x in new)
+               + "\n予約はしていません。取るなら予約サイトで「仮効」を選んでください\n" + TARGET_URL)
 
 
 def fetch_slots(session):
@@ -771,6 +808,10 @@ def run_check():
     keep = [s for s in slots if notified or slot_key(s) in seen]
     save_json(STATE_FILE, [slot_key(s) for s in keep])
     update_calendar(have)
+    try:
+        kako_check(session, have)
+    except Exception as e:  # 仮効のチェックで失敗しても、技能の予約には影響させない
+        print(f"仮効: エラー {type(e).__name__}")
 
 
 def main():
