@@ -376,16 +376,22 @@ def _kako(session, r, have):
     now = time.time()
     if mine:
         cur = mine[0]
-        want = next((x for x in free if key(x) < key(cur)
-                     and now - failed.get("kako-" + slot_key(x), 0) > FAIL_COOLDOWN), None)
-        print(f"仮効: 予約 {label(cur)} / それより早い空き {'あり' if want else 'なし'}")
+        # 技能と同じ日で、前後2時限以内の枠なら、教習所に2回来なくていい
+        def near(x):
+            return any(h["date"] == x["date"] and 1 <= abs(int(h["period"]) - int(x["period"])) <= 2 for h in have)
+        ok = [x for x in free if now - failed.get("kako-" + slot_key(x), 0) > FAIL_COOLDOWN]
+        if near(cur):   # 今の枠が技能の近く → 技能の近くで、もっと早い枠だけ
+            want = next((x for x in ok if near(x) and key(x) < key(cur)), None)
+        else:           # 技能の近くの枠があればそれを最優先、なければもっと早い枠
+            want = next((x for x in ok if near(x)), None) or next((x for x in ok if key(x) < key(cur)), None)
+        print(f"仮効: 予約 {label(cur)} / 入れ替え先 {'あり' if want else 'なし'}")
         if not want:
             return
         time.sleep(2)
         if book(session, r, want):
             time.sleep(1)
             if cancel(session, LAST_LIST or r, cur):
-                notify(f"🔁 仮効を前倒ししました\n・取った: {label(want)}\n・取り消した: {label(cur)}")
+                notify(f"🔁 仮効を入れ替えました\n・取った: {label(want)}\n・取り消した: {label(cur)}")
             else:
                 notify(f"⚠️ 仮効の早い枠は取れたけど、元の予約を取り消せませんでした\n・取った: {label(want)}\n・残っている: {label(cur)}\n予約サイトで確認してください")
             return
@@ -393,7 +399,7 @@ def _kako(session, r, have):
         time.sleep(1)
         res = swap(session, LAST_LIST or r, want, cur)
         if res == "ok":
-            notify(f"🔁 仮効を前倒ししました\n・取った: {label(want)}\n・取り消した: {label(cur)}")
+            notify(f"🔁 仮効を入れ替えました\n・取った: {label(want)}\n・取り消した: {label(cur)}")
         elif res == "lost":
             notify(f"🚨 仮効の前倒しに失敗して、元の予約も取り直せませんでした\n・消えた予約: {label(cur)}\n予約サイトを確認してください")
         else:
