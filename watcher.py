@@ -376,9 +376,9 @@ def _kako(session, r, have):
     now = time.time()
     if mine:
         cur = mine[0]
-        # 技能と同じ日で、前後2時限以内の枠なら、教習所に2回来なくていい
+        # 技能と同じ日で、前後3時限以内の枠なら、教習所に2回来なくていい
         def near(x):
-            return any(h["date"] == x["date"] and 1 <= abs(int(h["period"]) - int(x["period"])) <= 2 for h in have)
+            return any(h["date"] == x["date"] and 1 <= abs(int(h["period"]) - int(x["period"])) <= 3 for h in have)
         ok = [x for x in free if now - failed.get("kako-" + slot_key(x), 0) > FAIL_COOLDOWN]
         if near(cur):   # 今の枠が技能の近く → 技能の近くで、もっと早い枠だけ
             want = next((x for x in ok if near(x) and key(x) < key(cur)), None)
