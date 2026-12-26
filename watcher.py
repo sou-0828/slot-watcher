@@ -374,6 +374,9 @@ def _kako(session, r, have):
                    and not (datetime.fromisoformat(x["date"]).date().weekday() < 5 and int(x["period"]) >= 10)], key=key)
     failed = load_json(FAIL_FILE, {})
     now = time.time()
+    if mine and env("KAKO_SWAP") != "on":   # 仮効の予約は固定（入れ替えたいときは KAKO_SWAP=on）
+        print(f"仮効: 予約 {label(mine[0])}（固定中なので入れ替えない）")
+        return
     if mine:
         cur = mine[0]
         # 技能と同じ日で、前後3時限以内の枠なら、教習所に2回来なくていい
