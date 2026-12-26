@@ -376,6 +376,7 @@ def _kako(session, r, have):
     now = time.time()
     if mine and env("KAKO_SWAP") != "on":   # 仮効の予約は固定（入れ替えたいときは KAKO_SWAP=on）
         print(f"仮効: 予約 {label(mine[0])}（固定中なので入れ替えない）")
+        print("仮効の空き: " + ("、".join(label(x) for x in free[:10]) or "なし"))
         return
     if mine:
         cur = mine[0]
